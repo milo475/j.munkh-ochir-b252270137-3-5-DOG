@@ -80,19 +80,50 @@ WHERE NOT EXISTS (SELECT 1 FROM Products WITH (UPDLOCK,HOLDLOCK) WHERE Name=v.Na
 IF OBJECT_ID('Deliveries') IS NULL CREATE TABLE Deliveries(Id uniqueidentifier PRIMARY KEY, Recipient nvarchar(100) NOT NULL, Phone nvarchar(24) NOT NULL, Address nvarchar(480) NOT NULL, Note nvarchar(300) NOT NULL);
 IF OBJECT_ID('OrderProgress') IS NULL
 CREATE TABLE OrderProgress(Id uniqueidentifier PRIMARY KEY, Stage tinyint NOT NULL CHECK(Stage BETWEEN 0 AND 3));
+IF OBJECT_ID('CartVersions') IS NULL CREATE TABLE CartVersions(Buyer nvarchar(60) PRIMARY KEY, Revision bigint NOT NULL);
+IF OBJECT_ID('SavedCart') IS NULL CREATE TABLE SavedCart(Buyer nvarchar(60),ProductId int REFERENCES Products(Id),Qty int NOT NULL CHECK(Qty>0),Price int NOT NULL,PRIMARY KEY(Buyer,ProductId));
+IF OBJECT_ID('SavedAddresses') IS NULL CREATE TABLE SavedAddresses(Id int identity PRIMARY KEY,Buyer nvarchar(60),Recipient nvarchar(100),Phone nvarchar(24),Area nvarchar(160),Street nvarchar(300));
+IF OBJECT_ID('CancelledOrders') IS NULL CREATE TABLE CancelledOrders(Id uniqueidentifier PRIMARY KEY);
 COMMIT;");
     }
     internal static byte[] Hash(string password, byte[] salt)
     {
         using (var k = new Rfc2898DeriveBytes(password,salt,150000,HashAlgorithmName.SHA256)) return k.GetBytes(32);
     }
-    internal static void Buy(string buyer, Dictionary<int,CartItem> cart, Checkout delivery)
+    static void ClaimCart(SqlConnection db, SqlTransaction tx,string buyer,long revision)
+    {
+        using(var cmd=Command(db,@"UPDATE CartVersions SET Revision=Revision+1 WHERE Buyer=@p0 AND Revision=@p1;
+IF @@ROWCOUNT=0 THROW 50000,N'Сагс өөр цонхонд шинэчлэгдсэн байна. Дахин шалгана уу.',1;
+DELETE SavedCart WHERE Buyer=@p0;",new object[]{buyer,revision}))
+        {cmd.Transaction=tx; cmd.ExecuteNonQuery();}
+    }
+    internal static void SaveCart(string buyer,long revision,Dictionary<int,CartItem> cart)
+    {
+        using(var db=new SqlConnection(Server+"DogShopMN"))
+        {
+            db.Open();
+            using(var tx=db.BeginTransaction())
+            {
+                ClaimCart(db,tx,buyer,revision);
+                foreach(var p in cart)
+                using(var cmd=Command(db,"INSERT SavedCart VALUES(@p0,@p1,@p2,@p3)",new object[]{buyer,p.Key,p.Value.Qty,p.Value.Price}))
+                {cmd.Transaction=tx;cmd.ExecuteNonQuery();}
+                tx.Commit();
+            }
+        }
+    }
+    internal static void Buy(string buyer, Dictionary<int,CartItem> cart, Checkout delivery,long revision)
     {
         using (var db = new SqlConnection(Server + "DogShopMN"))
         {
             db.Open();
             using (var tx = db.BeginTransaction())
             {
+                ClaimCart(db,tx,buyer,revision);
+                if(delivery.SaveAddress)
+                using(var cmd=Command(db,@"IF NOT EXISTS(SELECT 1 FROM SavedAddresses WHERE Buyer=@p0 AND Recipient=@p1 AND Phone=@p2 AND Area=@p3 AND Street=@p4)
+                    INSERT SavedAddresses(Buyer,Recipient,Phone,Area,Street) VALUES(@p0,@p1,@p2,@p3,@p4)",new object[]{buyer,delivery.Recipient,delivery.Phone,delivery.Area,delivery.Street}))
+                {cmd.Transaction=tx;cmd.ExecuteNonQuery();}
                 var receipt = Guid.NewGuid();
                 using(var cmd=Command(db,"INSERT Deliveries(Id,Recipient,Phone,Address,Note) VALUES(@p0,@p1,@p2,@p3,@p4)",new object[]{receipt,delivery.Recipient,delivery.Phone,delivery.Address,delivery.Note}))
                 { cmd.Transaction=tx; cmd.ExecuteNonQuery(); }
@@ -111,6 +142,24 @@ internal class CartItem { public string Name; public int Price; public int Qty; 
 internal class Shop : Form
 {
     string buyer;
+    long revision;
+    void RestoreCart()
+    {
+        var rows=Store.Query(@"SET XACT_ABORT ON; BEGIN TRAN;
+IF NOT EXISTS(SELECT 1 FROM CartVersions WITH(UPDLOCK,HOLDLOCK) WHERE Buyer=@p0) INSERT CartVersions VALUES(@p0,0);
+SELECT v.Revision,c.ProductId,p.Name,c.Price,c.Qty FROM CartVersions v LEFT JOIN SavedCart c ON c.Buyer=v.Buyer
+LEFT JOIN Products p ON p.Id=c.ProductId WHERE v.Buyer=@p0; COMMIT;",buyer).Rows;
+        cart.Clear();
+        revision=(long)rows[0]["Revision"];
+        foreach(DataRow r in rows) if(!r.IsNull("ProductId"))
+            cart[(int)r["ProductId"]]=new CartItem{Name=(string)r["Name"],Price=(int)r["Price"],Qty=(int)r["Qty"]};
+    }
+    void PersistCart()
+    {
+        try {Store.SaveCart(buyer,revision,cart); revision++;}
+        catch {RestoreCart(); ShowCart(); throw;}
+        ShowCart();
+    }
     readonly Dictionary<int,CartItem> cart = new Dictionary<int,CartItem>();
     static DataGridView Grid() => new DataGridView { Dock=DockStyle.Fill, ReadOnly=true, AllowUserToAddRows=false, MultiSelect=false, SelectionMode=DataGridViewSelectionMode.FullRowSelect, AutoSizeColumnsMode=DataGridViewAutoSizeColumnsMode.Fill, RowHeadersVisible=false, BackgroundColor=Color.White };
     readonly DataGridView basket=Grid(), history=Grid();
@@ -154,7 +203,7 @@ internal class Shop : Form
             }
             var rows=Store.Query("SELECT * FROM Accounts WHERE Name=@p0",user).Rows;
             if(rows.Count==0 || !Store.Hash(pass.Text,(byte[])rows[0]["Salt"]).SequenceEqual((byte[])rows[0]["Hash"])) throw new Exception("Нэр эсвэл нууц үг буруу байна.");
-            buyer=(string)rows[0]["Name"]; pass.Clear(); MainView();
+            buyer=(string)rows[0]["Name"]; pass.Clear(); RestoreCart(); MainView();
         };
         var login=ActionButton("Нэвтрэх",()=>enter(false));
         panel.Controls.Add(login); panel.Controls.Add(ActionButton("Шинээр бүртгүүлэх",()=>enter(true))); AcceptButton=login;
@@ -176,14 +225,16 @@ internal class Shop : Form
         foreach(DataRow row in Store.Query("SELECT DISTINCT Category FROM Products ORDER BY Category").Rows)
             category.Items.Add(row[0]);
         category.SelectedIndex=0;
+        var size=new ComboBox {DropDownStyle=ComboBoxStyle.DropDownList,Width=110,Enabled=false};
+        size.Items.AddRange(new[]{"Бүх хэмжээ","S","M","L"}); size.SelectedIndex=0;
         var sort=new ComboBox {DropDownStyle=ComboBoxStyle.DropDownList,Width=150};
         sort.Items.AddRange(new[]{"Ангиллаар","Үнэ өсөхөөр","Үнэ буурахаар"});
         sort.SelectedIndex=0;
         var min=new NumericUpDown {Maximum=int.MaxValue,ThousandsSeparator=true,Width=102};
         var max=new NumericUpDown {Maximum=int.MaxValue,ThousandsSeparator=true,Width=102};
-        bar.Controls.AddRange(new Control[]{category,sort,new Label{Text="Доод үнэ ₮",AutoSize=true},min,new Label{Text="Дээд үнэ ₮ (0 = бүгд)",AutoSize=true},max});
+        bar.Controls.AddRange(new Control[]{category,size,sort,new Label{Text="Доод үнэ ₮",AutoSize=true},min,new Label{Text="Дээд үнэ ₮ (0 = бүгд)",AutoSize=true},max});
         Action refresh=()=>{
-            var rows=Store.Query("SELECT Id,Category,Name,Price,Stock FROM Products WHERE (LEN(@p0)=0 OR CHARINDEX(@p0,Name)>0 OR CHARINDEX(@p0,Category)>0) AND (@p1='' OR Category=@p1) AND Price>=@p2 AND (@p3=0 OR Price<=@p3) ORDER BY CASE WHEN @p4=1 THEN Price END ASC, CASE WHEN @p4=2 THEN Price END DESC,Category,Id",search.Text.Trim(),category.SelectedIndex==0?"":category.Text,(int)min.Value,(int)max.Value,sort.SelectedIndex).Rows;
+            var rows=Store.Query("SELECT Id,Category,Name,Price,Stock FROM Products WHERE (LEN(@p0)=0 OR CHARINDEX(@p0,Name)>0 OR CHARINDEX(@p0,Category)>0) AND (@p1='' OR Category=@p1) AND (@p5='' OR RIGHT(Name,3)=N'· '+@p5) AND Price>=@p2 AND (@p3=0 OR Price<=@p3) ORDER BY CASE WHEN @p4=1 THEN Price END ASC, CASE WHEN @p4=2 THEN Price END DESC,Category,Id",search.Text.Trim(),category.SelectedIndex==0?"":category.Text,(int)min.Value,(int)max.Value,sort.SelectedIndex,size.Enabled && size.SelectedIndex>0?size.Text:"").Rows;
             catalog.SuspendLayout();
             while(catalog.Controls.Count>0) catalog.Controls[0].Dispose();
             foreach(DataRow row in rows)
@@ -208,7 +259,7 @@ internal class Shop : Form
                     CartItem item;
                     if(!cart.TryGetValue(id,out item)) item=new CartItem{Name=title,Price=price};
                     if(item.Qty+(int)qty.Value>stock) throw new Exception("Үлдэгдэл хүрэлцэхгүй байна.");
-                    item.Qty+=(int)qty.Value; cart[id]=item; ShowCart();
+                    item.Qty+=(int)qty.Value; cart[id]=item; PersistCart();
                     bag.Text="Миний сагс ("+cart.Values.Sum(x=>x.Qty)+")";
                 });
                 add.Enabled=stock>0; card.Controls.Add(add); catalog.Controls.Add(card);
@@ -216,7 +267,8 @@ internal class Shop : Form
             if(rows.Count==0) catalog.Controls.Add(new Label{Text="Бараа олдсонгүй.",AutoSize=true});
             catalog.ResumeLayout();
         };
-        category.SelectedIndexChanged+=(s,e)=>refresh(); sort.SelectedIndexChanged+=(s,e)=>refresh();
+        category.SelectedIndexChanged+=(s,e)=>{size.Enabled=category.Text=="Хувцас"; refresh();};
+        size.SelectedIndexChanged+=(s,e)=>refresh(); sort.SelectedIndexChanged+=(s,e)=>refresh();
         min.ValueChanged+=(s,e)=>refresh(); max.ValueChanged+=(s,e)=>refresh();
         search.TextChanged+=(s,e)=>refresh();
         shop.Controls.Add(catalog); shop.Controls.Add(bar);
@@ -229,27 +281,28 @@ internal class Shop : Form
                 throw new Exception("Үлдэгдэл хүрэлцэхгүй байна.");
             item.Qty+=delta;
             if(item.Qty==0) cart.Remove(id);
-            ShowCart();
+            PersistCart();
             foreach(DataGridViewRow row in basket.Rows)
                 if((int)row.Cells["Id"].Value==id) basket.CurrentCell=row.Cells["Бараа"];
             bag.Text="Миний сагс ("+cart.Values.Sum(x=>x.Qty)+")";
         };
         actions.Controls.AddRange(new Control[]{ActionButton("−",()=>change(-1)),ActionButton("+",()=>change(1)),ActionButton("Сонгосныг хасах",()=>{
-            if(basket.CurrentRow!=null) cart.Remove((int)basket.CurrentRow.Cells["Id"].Value); ShowCart(); bag.Text="Миний сагс ("+cart.Values.Sum(x=>x.Qty)+")";
+            if(basket.CurrentRow!=null) cart.Remove((int)basket.CurrentRow.Cells["Id"].Value); PersistCart(); bag.Text="Миний сагс ("+cart.Values.Sum(x=>x.Qty)+")";
         }),ActionButton("Захиалга хийх",()=>{
             if(cart.Count==0) throw new Exception("Сагс хоосон байна.");
-            using(var delivery=new Checkout(cart.Values.Sum(x=>(long)x.Price*x.Qty)))
+            using(var delivery=new Checkout(buyer,cart.Values.Sum(x=>(long)x.Price*x.Qty)))
             {
                 if(delivery.ShowDialog(this)!=DialogResult.OK) return;
-                Store.Buy(buyer,cart,delivery);
+                try {Store.Buy(buyer,cart,delivery,revision); revision++;}
+                catch {RestoreCart(); ShowCart(); throw;}
             } cart.Clear(); bag.Text="Миний сагс"; ShowCart(); tabs.SelectedTab=orders; refresh();
         }),total});
         bag.Controls.Add(basket); bag.Controls.Add(actions); orders.Controls.Add(history); history.AutoSizeColumnsMode=DataGridViewAutoSizeColumnsMode.AllCells;
         Action loadOrders=()=>history.DataSource=Store.Query(@"SELECT s.Id [Захиалга],MIN(SoldAt) [Огноо],
             SUM(CAST(Qty AS bigint)) [Тоо],SUM(CAST(Qty AS bigint)*Price) [Нийт ₮],
-            CASE COALESCE(MAX(o.Stage),0) WHEN 0 THEN N'Хүлээн авсан' WHEN 1 THEN N'Бэлтгэж байна'
-            WHEN 2 THEN N'Хүргэлтэд гарсан' WHEN 3 THEN N'Хүргэгдсэн' END [Төлөв]
-            FROM Sales s LEFT JOIN OrderProgress o ON o.Id=s.Id WHERE Buyer=@p0 GROUP BY s.Id ORDER BY MIN(SoldAt) DESC",buyer);
+            CASE WHEN COUNT(c.Id)>0 THEN N'Цуцлагдсан' ELSE CASE COALESCE(MAX(o.Stage),0) WHEN 0 THEN N'Хүлээн авсан' WHEN 1 THEN N'Бэлтгэж байна'
+            WHEN 2 THEN N'Хүргэлтэд гарсан' WHEN 3 THEN N'Хүргэгдсэн' END END [Төлөв]
+            FROM Sales s LEFT JOIN OrderProgress o ON o.Id=s.Id LEFT JOIN CancelledOrders c ON c.Id=s.Id WHERE Buyer=@p0 GROUP BY s.Id ORDER BY MIN(SoldAt) DESC",buyer);
         Action receipt=()=>{
             if(history.CurrentRow==null) return;
             var cells=history.CurrentRow.Cells;
@@ -275,13 +328,48 @@ internal class Shop : Form
         var orderActions=new FlowLayoutPanel {Dock=DockStyle.Bottom,AutoSize=true};
         orderActions.Controls.Add(ActionButton("Баримт харах",receipt));
         orderActions.Controls.Add(ActionButton("Төлөв шинэчлэх",loadOrders));
+        orderActions.Controls.Add(ActionButton("Дахин захиалах",()=>{
+            if(history.CurrentRow==null)return;
+            var id=(Guid)history.CurrentRow.Cells["Захиалга"].Value;
+            RestoreCart(); ShowCart();
+            var proposal=new Dictionary<int,CartItem>();
+            var preview=new System.Text.StringBuilder();
+            foreach(DataRow r in Store.Query(@"SELECT p.Id,p.Name,p.Stock,p.Price,s.Qty,s.Price OldPrice FROM Sales s JOIN Products p ON p.Id=s.ProductId WHERE s.Buyer=@p0 AND s.Id=@p1",buyer,id).Rows)
+            {
+                int key=(int)r["Id"],price=(int)r["Price"],wanted=(int)r["Qty"];
+                cart.TryGetValue(key,out CartItem current);
+                int existing=current==null?0:current.Qty;
+                int add=Math.Min(wanted,Math.Max(0,(int)r["Stock"]-existing));
+                preview.AppendLine(r["Name"]+" · "+add+"/"+wanted+" ш · "+price.ToString("N0")+" ₮");
+                if(price!=(int)r["OldPrice"] || (current!=null && current.Price!=price)) preview.AppendLine("Үнэ шинэчлэгдсэн.");
+                if(add<wanted) preview.AppendLine("Үлдэгдэл хүрэлцэхгүй.");
+                if(add>0) proposal[key]=new CartItem{Name=(string)r["Name"],Price=price,Qty=existing+add};
+            }
+            if(proposal.Count==0){MessageBox.Show(this,preview.ToString(),"Нэмэх боломжгүй");return;}
+            if(MessageBox.Show(this,preview.ToString(),"Сагсанд нэмэх үү?",MessageBoxButtons.YesNo)!=DialogResult.Yes)return;
+            foreach(var p in proposal) cart[p.Key]=p.Value;
+            PersistCart(); bag.Text="Миний сагс ("+cart.Values.Sum(x=>x.Qty)+")"; tabs.SelectedTab=bag;
+        }));
+        orderActions.Controls.Add(ActionButton("Захиалга цуцлах",()=>{
+            if(history.CurrentRow==null)return;
+            if(MessageBox.Show(this,"Сонгосон захиалгыг цуцлах уу?","Захиалга",MessageBoxButtons.YesNo)!=DialogResult.Yes)return;
+            Store.Query(@"SET XACT_ABORT ON; BEGIN TRAN;
+IF NOT EXISTS(SELECT 1 FROM Sales WHERE Id=@p0 AND Buyer=@p1) THROW 50000,N'Захиалга олдсонгүй.',1;
+IF EXISTS(SELECT 1 FROM OrderProgress WITH(UPDLOCK,HOLDLOCK) WHERE Id=@p0 AND Stage>0)
+OR EXISTS(SELECT 1 FROM CancelledOrders WITH(UPDLOCK,HOLDLOCK) WHERE Id=@p0)
+THROW 50000,N'Зөвхөн хүлээн авсан захиалгыг цуцална.',1;
+INSERT CancelledOrders VALUES(@p0);
+UPDATE p SET Stock=Stock+s.Qty FROM Products p JOIN Sales s ON p.Id=s.ProductId WHERE s.Id=@p0 AND s.Buyer=@p1;
+COMMIT;",history.CurrentRow.Cells["Захиалга"].Value,buyer);
+            loadOrders(); refresh();
+        }));
         orders.Controls.Add(orderActions);
         tabs.SelectedIndexChanged+=(s,e)=>{if(tabs.SelectedTab==orders)loadOrders();};
         var logout=ActionButton(buyer+" · Гарах",()=>{cart.Clear(); Login();});
         var header=new Panel {Dock=DockStyle.Top,Height=62,BackColor=Color.FromArgb(29,82,67),Padding=new Padding(18,8,18,8)};
         var logo=Heading("dog · Нохойн дэлгүүр",19); logo.ForeColor=Color.White; logo.Dock=DockStyle.Left;
         logout.Dock=DockStyle.Right; header.Controls.Add(logo); header.Controls.Add(logout); Controls.Add(header);
-        refresh(); ShowCart();
+        bag.Text="Миний сагс ("+cart.Values.Sum(x=>x.Qty)+")"; refresh(); ShowCart();
     }
     void ShowCart()
     {
@@ -295,6 +383,7 @@ internal class Shop : Form
         catch(Exception ex){MessageBox.Show(ex.Message,"dog");}
     }
 }
+
 
 
 
